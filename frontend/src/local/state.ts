@@ -34,7 +34,9 @@ export interface HistoryRow {
   source: 'manual' | 'ai' | 'system'; description: string; created_at: string;
   undone_at: string | null; before: unknown
 }
-export interface AiLocal { base_url: string; model: string; api_key: string }
+export interface AiLocal { base_url: string; model: string; api_key: string; embed_model?: string }
+/** 每个箱子最多保留的图片张数（多方位展示，卡片上左右滑动） */
+export const MAX_CONTAINER_IMAGES = 9
 /** 电脑开关配置（MAC/IP/控制令牌）。只存本机，不随云同步上传（含令牌）。 */
 export interface PcHostRow {
   id: number; name: string; mac: string; ip: string; port: number; token: string
@@ -69,7 +71,7 @@ export function freshState(): LocalState {
     version: 1, seq: 1000,
     members: [{ id: 1, name: '家', sort_order: 1 }],
     groups: [], containers: [], items: [], recipes: [], attachments: [], history: [],
-    ai: { base_url: 'http://192.168.3.100:31415/v1', model: 'auto', api_key: '' },
+    ai: { base_url: 'http://192.168.3.100:31415/v1', model: 'auto', api_key: '', embed_model: '' },
     pcs: [],
     health: [],
   }
@@ -175,6 +177,15 @@ function coverOf(kind: 'container' | 'item' | 'recipe', id: number): number | nu
   return rows.length ? Math.max(...rows.map((a) => a.id)) : null
 }
 
+/** 一个实体名下的全部图片 id（按上传先后升序；箱子多图轮播用第一张作封面）。 */
+export function imageIdsOf(kind: 'container' | 'item' | 'recipe', id: number): number[] {
+  return state.attachments
+    .filter((a) =>
+      (kind === 'container' ? a.container_id : kind === 'item' ? a.item_id : a.recipe_id) === id && a.kind === 'image')
+    .map((a) => a.id)
+    .sort((a, b) => a - b)
+}
+
 export function containerView(c: ContainerRow) {
   const items = itemsOf(c.id)
   const group = state.groups.find((g) => g.id === c.group_id)
@@ -186,6 +197,7 @@ export function containerView(c: ContainerRow) {
     quantity_sum: items.reduce((s, i) => s + (i.quantity ?? 0), 0),
     attachment_count: state.attachments.filter((a) => a.container_id === c.id).length,
     cover_attachment_id: coverOf('container', c.id),
+    image_ids: imageIdsOf('container', c.id),
     item_names: items.map((i) => i.name).join('、') || null,
   }
 }
@@ -227,24 +239,29 @@ export function memberSummary() {
 export async function storeAttachment(
   file: File, link: { item_id?: number; container_id?: number; recipe_id?: number }, source: 'manual' | 'ai',
 ): Promise<AttachmentRow> {
-  const id = nextId()
   const mime = file.type || 'application/octet-stream'
   const kind: AttachmentRow['kind'] = mime.startsWith('image/') ? 'image' : mime.startsWith('video/') ? 'video' : 'file'
+  // 箱子：多张照片并存（卡片上左右滑动展示），设上限；物品/菜谱：封面只留一张，新图替换旧图
+  if (kind === 'image') {
+    if (link.container_id != null) {
+      const count = state.attachments.filter((a) => a.container_id === link.container_id && a.kind === 'image').length
+      if (count >= MAX_CONTAINER_IMAGES) throw new Error(`每个箱子最多 ${MAX_CONTAINER_IMAGES} 张照片`)
+    } else {
+      const olds = state.attachments.filter((a) =>
+        (link.item_id != null ? a.item_id === link.item_id : link.recipe_id != null && a.recipe_id === link.recipe_id)
+        && a.kind === 'image')
+      for (const old of olds) {
+        state.attachments = state.attachments.filter((a) => a.id !== old.id)
+        await blobDelete(old.id)
+        const oldUrl = blobUrls.get(old.id)
+        if (oldUrl) { URL.revokeObjectURL(oldUrl); blobUrls.delete(old.id) }
+      }
+    }
+  }
+  const id = nextId()
   const row: AttachmentRow = {
     id, item_id: link.item_id ?? null, container_id: link.container_id ?? null, recipe_id: link.recipe_id ?? null,
     kind, filename: file.name || `file-${id}`, mime_type: mime, size_bytes: file.size, created_at: now(),
-  }
-  // 封面只留一张：同实体已有图片时，新图替换旧图（附件字节与元数据一并删除）
-  if (kind === 'image') {
-    const olds = state.attachments.filter((a) =>
-      (link.item_id != null ? a.item_id === link.item_id : link.container_id != null ? a.container_id === link.container_id : link.recipe_id != null && a.recipe_id === link.recipe_id)
-      && a.kind === 'image')
-    for (const old of olds) {
-      state.attachments = state.attachments.filter((a) => a.id !== old.id)
-      await blobDelete(old.id)
-      const oldUrl = blobUrls.get(old.id)
-      if (oldUrl) { URL.revokeObjectURL(oldUrl); blobUrls.delete(old.id) }
-    }
   }
   state.attachments.unshift(row)
   await blobPut(id, { mime, bytes: file })

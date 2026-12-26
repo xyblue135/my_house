@@ -2,13 +2,20 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { fitRect, rotatedSize, stageRectToImage, unrotateRect } from '../utils/cropMath'
 
+/**
+ * 裁剪器：打开就把原图直接挂到 <img>（浏览器异步解码并缩放显示），不再等
+ * createImageBitmap + canvas 重编码出预览 —— 那两步就是之前「准备图片…」卡住的原因。
+ * 完整分辨率位图在后台并行解码，用户拖选区的这段时间正好解完，点「裁剪完成」时只需
+ * 对选区做一次 drawImage + JPEG 编码。旋转仍然只改 CSS transform，零编码。
+ */
 const props = defineProps<{ file: File }>()
 const emit = defineEmits<{ confirm: [File]; skip: []; cancel: [] }>()
 
 const stageRef = ref<HTMLDivElement | null>(null)
+const imgEl = ref<HTMLImageElement | null>(null)
 const imgUrl = ref('')
 const processing = ref(false)
-// 解码/出预览期间给个明确的「在干活」提示，避免用户以为卡死
+// 只覆盖「原图 URL 挂上到浏览器量出尺寸」这一小段，不再包含位图解码
 const decoding = ref(true)
 // 顺时针 90° 的次数。旋转只改显示和最终编码，不重新编码原图
 const rotation = ref(0)
@@ -18,10 +25,14 @@ const imgRect = reactive({ x: 0, y: 0, w: 0, h: 0 })
 // 选区（stage 坐标）
 const crop = reactive({ x: 0, y: 0, w: 0, h: 0 })
 
-// 绘制源：ImageBitmap（createImageBitmap 原生纠正 EXIF），保留原分辨率用于出图
+// 预览显示用原图 objectURL；出图用后台解码好的位图
+let objectUrl: string | null = null
 let drawSource: ImageBitmap | HTMLImageElement | null = null
-let previewUrl: string | null = null
+let decodePromise: Promise<ImageBitmap | HTMLImageElement> | null = null
 let loadToken = 0
+// 原图（已按 EXIF 纠正方向）的像素尺寸，来自 <img> 的 naturalWidth/Height
+let srcW = 0
+let srcH = 0
 let dragging = false
 let dragMode = 'move'
 let startX = 0
@@ -29,8 +40,6 @@ let startY = 0
 let startCrop = { x: 0, y: 0, w: 0, h: 0 }
 
 const MIN = 24
-// 预览图长边：<img> 只解码这么大，不再把 1200 万像素原图整张解码一次
-const PREVIEW_MAX = 1280
 // 出图长边
 const OUTPUT_MAX = 1600
 
@@ -38,21 +47,25 @@ function clamp(v: number, lo: number, hi: number) { return Math.max(lo, Math.min
 
 /** 旋转后的像素尺寸 */
 function dims(): { w: number; h: number } {
-  if (!drawSource) return { w: 1, h: 1 }
-  return rotatedSize(drawSource.width, drawSource.height, rotation.value)
+  if (!srcW || !srcH) return { w: 1, h: 1 }
+  return rotatedSize(srcW, srcH, rotation.value)
 }
 
-function releaseSource() {
-  const src = drawSource
-  drawSource = null
+function closeSource(src: ImageBitmap | HTMLImageElement | null) {
   if (src && typeof (src as ImageBitmap).close === 'function') {
     try { (src as ImageBitmap).close() } catch { /* ignore */ }
   }
 }
 
-function releasePreview() {
-  if (previewUrl) URL.revokeObjectURL(previewUrl)
-  previewUrl = null
+function releaseSource() {
+  const src = drawSource
+  drawSource = null
+  closeSource(src)
+}
+
+function releaseObjectUrl() {
+  if (objectUrl) URL.revokeObjectURL(objectUrl)
+  objectUrl = null
 }
 
 /** 解码成 ImageBitmap；老内核不支持时回退 <img> */
@@ -74,29 +87,8 @@ async function decode(blob: Blob): Promise<ImageBitmap | HTMLImageElement> {
   }
 }
 
-/** 用已解码的位图缩出一张预览图，供 <img> 显示（避免二次整图解码） */
-async function makePreview(src: ImageBitmap | HTMLImageElement, fallback: Blob): Promise<string> {
-  const scale = Math.min(1, PREVIEW_MAX / Math.max(src.width, src.height))
-  const cw = Math.max(1, Math.round(src.width * scale))
-  const ch = Math.max(1, Math.round(src.height * scale))
-  try {
-    const canvas = document.createElement('canvas')
-    canvas.width = cw
-    canvas.height = ch
-    const ctx = canvas.getContext('2d')
-    if (!ctx) throw new Error('no 2d context')
-    ctx.imageSmoothingQuality = 'medium'
-    ctx.drawImage(src, 0, 0, cw, ch)
-    const blob = await new Promise<Blob | null>(r => canvas.toBlob(r, 'image/jpeg', 0.86))
-    if (!blob) throw new Error('preview encode failed')
-    return URL.createObjectURL(blob)
-  } catch {
-    return URL.createObjectURL(fallback)
-  }
-}
-
 async function applySource(): Promise<void> {
-  if (!drawSource || !stageRef.value) return
+  if (!stageRef.value || !srcW || !srcH) return
   const stage = stageRef.value
   // 首帧可能还没布局完成，等一帧再量
   if (!stage.clientWidth || !stage.clientHeight) {
@@ -136,7 +128,7 @@ const previewStyle = computed(() => {
 
 /** 旋转：只改状态 + 重排显示，不做任何解码/编码，点下去立刻响应 */
 function rotate(dir: 1 | -1) {
-  if (!drawSource) return
+  if (!srcW || !srcH) return
   rotation.value = (rotation.value + (dir === 1 ? 1 : 3)) % 4
   void applySource()
 }
@@ -197,15 +189,36 @@ function filename() {
   return `${base}.jpg`
 }
 
+/** 等后台解码的位图就绪（通常用户调选区时已经解完，点确认不用等）。 */
+async function ensureSource(): Promise<ImageBitmap | HTMLImageElement | null> {
+  if (drawSource) return drawSource
+  if (decodePromise) {
+    try {
+      const src = await decodePromise
+      if (src && !drawSource) drawSource = src
+      return drawSource
+    } catch { /* 落到下面的再解一次 */ }
+  }
+  try {
+    const src = await decode(props.file)
+    drawSource = src
+    return src
+  } catch {
+    return null
+  }
+}
+
 async function confirm() {
-  if (!drawSource || processing.value) return
+  if (processing.value) return
   processing.value = true
   try {
+    const src = await ensureSource()
+    if (!src) return
     const { w: nw, h: nh } = dims()
     // 用户看到的选区（旋转后坐标系）→ 原图像素
     const viewed = stageRectToImage(crop, imgRect, nw, nh)
-    const src = unrotateRect(viewed, rotation.value, drawSource.width, drawSource.height)
-    if (src.w < 1 || src.h < 1) return
+    const rect = unrotateRect(viewed, rotation.value, srcW, srcH)
+    if (rect.w < 1 || rect.h < 1) return
 
     const outW = Math.max(1, Math.round(viewed.w))
     const outH = Math.max(1, Math.round(viewed.h))
@@ -219,14 +232,14 @@ async function confirm() {
 
     const r = rotation.value % 4
     if (r === 0) {
-      ctx.drawImage(drawSource, src.x, src.y, src.w, src.h, 0, 0, canvas.width, canvas.height)
+      ctx.drawImage(src, rect.x, rect.y, rect.w, rect.h, 0, 0, canvas.width, canvas.height)
     } else {
       // 一次带变换的绘制：把原图那块区域按显示朝向转到画布上
       ctx.translate(canvas.width / 2, canvas.height / 2)
       ctx.rotate((r * Math.PI) / 2)
-      const dw = src.w * scale
-      const dh = src.h * scale
-      ctx.drawImage(drawSource, src.x, src.y, src.w, src.h, -dw / 2, -dh / 2, dw, dh)
+      const dw = rect.w * scale
+      const dh = rect.h * scale
+      ctx.drawImage(src, rect.x, rect.y, rect.w, rect.h, -dw / 2, -dh / 2, dw, dh)
     }
 
     const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.85))
@@ -237,39 +250,48 @@ async function confirm() {
   }
 }
 
-async function loadFile(file: File) {
-  const token = ++loadToken
-  decoding.value = true
-  rotation.value = 0
-  let src: ImageBitmap | HTMLImageElement | null = null
-  try {
-    src = await decode(file)
-    if (token !== loadToken) { releaseBitmap(src); return }
-    releaseSource()
-    drawSource = src
-    await applySource()
-    const url = await makePreview(src, file)
-    if (token !== loadToken) { URL.revokeObjectURL(url); return }
-    releasePreview()
-    previewUrl = url
-    imgUrl.value = url
-  } catch {
-    if (token === loadToken) imgUrl.value = ''
-  } finally {
-    if (token === loadToken) decoding.value = false
-  }
+function onImgLoad() {
+  const el = imgEl.value
+  if (!el || srcW || srcH) return
+  if (!el.naturalWidth || !el.naturalHeight) return
+  srcW = el.naturalWidth
+  srcH = el.naturalHeight
+  void applySource().then(() => { decoding.value = false })
 }
 
-function releaseBitmap(src: ImageBitmap | HTMLImageElement) {
-  if (typeof (src as ImageBitmap).close === 'function') {
-    try { (src as ImageBitmap).close() } catch { /* ignore */ }
-  }
+function onImgError() {
+  decoding.value = false
+  imgUrl.value = ''
+}
+
+function loadFile(file: File) {
+  const token = ++loadToken
+  releaseSource()
+  releaseObjectUrl()
+  decodePromise = null
+  rotation.value = 0
+  decoding.value = true
+  srcW = 0
+  srcH = 0
+  imgRect.w = 0; imgRect.h = 0
+  crop.w = 0; crop.h = 0
+
+  // 1) 立刻挂原图 URL：浏览器后台解码、按显示尺寸缩放，界面不等编码
+  objectUrl = URL.createObjectURL(file)
+  imgUrl.value = objectUrl
+  // 2) 并行解一份完整位图供出图；用户调选区的几秒正好解完
+  decodePromise = decode(file).then((src) => {
+    if (token !== loadToken) { closeSource(src); return src }
+    if (!drawSource) drawSource = src
+    return src
+  })
+  decodePromise.catch(() => undefined)
 }
 
 onMounted(() => { void loadFile(props.file) })
 
 // 队列里切到下一张图时 props.file 会变，组件不重挂载，需要手动重新加载
-watch(() => props.file, (f) => { if (f) void loadFile(f) })
+watch(() => props.file, (f) => { if (f) loadFile(f) })
 
 onBeforeUnmount(() => {
   loadToken++
@@ -277,7 +299,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointerup', onPointerUp)
   window.removeEventListener('pointercancel', onPointerUp)
   releaseSource()
-  releasePreview()
+  releaseObjectUrl()
 })
 </script>
 
@@ -290,8 +312,18 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="crop-stage" ref="stageRef">
-        <img v-if="imgUrl" class="crop-img" :src="imgUrl" alt="" :style="previewStyle" />
-        <p v-if="decoding" class="crop-hint">正在准备图片…</p>
+        <img
+          v-if="imgUrl"
+          ref="imgEl"
+          class="crop-img"
+          :src="imgUrl"
+          alt=""
+          :style="previewStyle"
+          draggable="false"
+          @load="onImgLoad"
+          @error="onImgError"
+        />
+        <p v-if="decoding" class="crop-hint">正在载入图片…</p>
         <div v-else-if="imgRect.w" class="crop-box" :style="{ left: crop.x + 'px', top: crop.y + 'px', width: crop.w + 'px', height: crop.h + 'px' }"
           @pointerdown.prevent="onPointerDown($event, 'move')">
           <span v-for="h in ['nw','n','ne','e','se','s','sw','w']" :key="h" class="crop-handle" :class="'h-' + h"
@@ -300,11 +332,11 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="crop-toolbar">
-        <button type="button" class="outline-btn compact" :disabled="!drawSource || processing" @click="rotate(-1)">⟲ 左转</button>
-        <button type="button" class="outline-btn compact" :disabled="!drawSource || processing" @click="rotate(1)">⟳ 右转</button>
+        <button type="button" class="outline-btn compact" :disabled="!srcW || processing" @click="rotate(-1)">⟲ 左转</button>
+        <button type="button" class="outline-btn compact" :disabled="!srcW || processing" @click="rotate(1)">⟳ 右转</button>
         <span class="grow"></span>
         <button type="button" class="outline-btn" @click="emit('skip')">用原图</button>
-        <button class="primary-btn" :disabled="processing || decoding" @click="confirm">{{ processing ? "处理中…" : "裁剪完成" }}</button>
+        <button class="primary-btn" :disabled="processing || decoding || !imgRect.w" @click="confirm">{{ processing ? "处理中…" : "裁剪完成" }}</button>
       </div>
     </div>
   </div>

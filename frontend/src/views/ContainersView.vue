@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import { useAppStore } from '../store'
 import { useItemModals } from '../composables/useItemModals'
 import { useAppBootstrap } from '../composables/useAppBootstrap'
@@ -8,6 +8,7 @@ import { containerInScope, scopeLabel, normalizeScope } from '../composables/use
 import { speak } from '../composables/useSpeech'
 import { api, attachmentUrl } from '../api'
 import ContainerDetailModal from '../components/ContainerDetailModal.vue'
+import CoverCarousel from '../components/CoverCarousel.vue'
 import AiAssistantPanel from '../components/AiAssistantPanel.vue'
 import AppIcon from '../components/AppIcon.vue'
 import type { Container, Item } from '../types'
@@ -33,14 +34,31 @@ function groupVisible(c: { group_id?: number | null }): boolean {
 }
 const query = ref('')
 const planText = ref('')
-const aiEnabled = ref(false)
+// 查找方式三档：默认搜索（关键词+模糊）/ RAG（本地模糊+向量语义）/ AI（网关大模型）
+type SearchMode = 'default' | 'rag' | 'ai'
+const SEARCH_MODE_KEY = 'myhouse.searchMode'
+const SEARCH_MODES: { value: SearchMode; label: string }[] = [
+  { value: 'default', label: '默认搜索' },
+  { value: 'rag', label: 'RAG' },
+  { value: 'ai', label: 'AI' },
+]
+const searchMode = ref<SearchMode>((localStorage.getItem(SEARCH_MODE_KEY) as SearchMode) || 'default')
+const aiEnabled = computed(() => searchMode.value === 'ai')
 const aiBusy = ref(false)
 const aiPanel = ref<InstanceType<typeof AiAssistantPanel> | null>(null)
 // 房间概念已下线：AI 始终在全库范围查找
 const allOwnerIds = computed(() => store.members.map((member) => member.id))
 const searchResults = ref<Item[]>([])
+const ragContainers = ref<Container[]>([])
+const ragMeta = ref<{ mode: 'hybrid' | 'local'; configured: boolean } | null>(null)
 const searching = ref(false)
 const searchError = ref('')
+function setSearchMode(mode: SearchMode) {
+  if (searchMode.value === mode) return
+  searchMode.value = mode
+  localStorage.setItem(SEARCH_MODE_KEY, mode)
+  cancelSort()
+}
 const editingSort = ref(false)
 const sortList = ref<Container[]>([])
 const dragIndex = ref<number | null>(null)
@@ -61,7 +79,7 @@ const displayContainers = computed(() => {
   return rows.sort((a, b) => (b.last_opened_at ?? '').localeCompare(a.last_opened_at ?? ''))
 })
 const currentScopeLabel = computed(() => scopeLabel(myGroups.value))
-const matchingContainers = computed(() =>
+const keywordContainers = computed(() =>
   store.containers.filter(
     (c) =>
       containerInScope(c) &&
@@ -69,6 +87,11 @@ const matchingContainers = computed(() =>
         .toLocaleLowerCase()
         .includes(query.value.trim().toLocaleLowerCase()),
   ),
+)
+const matchingContainers = computed(() =>
+  searchMode.value === 'rag'
+    ? ragContainers.value.filter((c) => containerInScope(c))
+    : keywordContainers.value,
 )
 const scopedResults = computed(() =>
   searchResults.value.filter((item) => {
@@ -84,21 +107,39 @@ watch(myGroups, (groups) => normalizeScope(groups), { immediate: true })
 watch(hiddenGroups, cancelSort)
 watch(query, cancelSort)
 
-// Query the server, so search also finds items beyond the initial inventory page.
-watch([query, aiEnabled, () => store.items], ([value], _, onCleanup) => {
+interface RagResponse {
+  items: Item[]; containers: Container[]; mode: 'hybrid' | 'local'; configured: boolean
+}
+
+// 查找：默认 / RAG 走本地接口（RAG 会异步叠加向量），AI 走 AiAssistantPanel
+watch([query, searchMode, () => store.items], ([value, mode], _, onCleanup) => {
   const keyword = value.trim()
   searchResults.value = []
+  ragContainers.value = []
+  ragMeta.value = null
   searchError.value = ''
-  searching.value = !!keyword && !aiEnabled.value
-  if (!keyword || aiEnabled.value) return
+  searching.value = !!keyword && mode !== 'ai'
+  if (!keyword || mode === 'ai') return
   const controller = new AbortController()
   const timer = window.setTimeout(async () => {
     try {
-      const result = await api<Item[]>(
-        '/api/items?q=' + encodeURIComponent(keyword),
-        { signal: controller.signal },
-      )
-      if (!controller.signal.aborted) searchResults.value = result
+      if (mode === 'rag') {
+        const result = await api<RagResponse>(
+          '/api/rag?q=' + encodeURIComponent(keyword),
+          { signal: controller.signal },
+        )
+        if (!controller.signal.aborted) {
+          searchResults.value = result.items
+          ragContainers.value = result.containers
+          ragMeta.value = { mode: result.mode, configured: result.configured }
+        }
+      } else {
+        const result = await api<Item[]>(
+          '/api/items?q=' + encodeURIComponent(keyword),
+          { signal: controller.signal },
+        )
+        if (!controller.signal.aborted) searchResults.value = result
+      }
     } catch (error) {
       if (!controller.signal.aborted) searchError.value = (error as Error).message
     } finally {
@@ -115,9 +156,12 @@ function submitSearch(event?: Event) {
   if (event instanceof KeyboardEvent && event.isComposing) return
   if (aiEnabled.value && !aiBusy.value) void aiPanel.value?.sendChat(query.value)
 }
-function submitPlan() {
+async function submitPlan() {
   const value = planText.value.trim()
   if (!value || aiBusy.value) return
+  // AI 整理也走 AI 面板：先切到 AI 档，等面板挂载后再发
+  if (searchMode.value !== 'ai') setSearchMode('ai')
+  await nextTick()
   void aiPanel.value?.planAndConfirm(value)
   planText.value = ''
 }
@@ -401,23 +445,35 @@ function openContainer(id: number): void {
     </div>
 
     <div class="inventory-tools">
-      <form class="inventory-search" role="search" @submit.prevent="submitSearch()">
-        <div class="search-box" :class="{ 'ai-search-active': aiEnabled }">
-          <AppIcon :name="aiEnabled ? 'sparkles' : 'search'" :size="21" />
+      <form class="inventory-search main-search" role="search" @submit.prevent="submitSearch()">
+        <div class="search-box" :class="{ 'ai-search-active': aiEnabled, 'rag-search-active': searchMode === 'rag' }">
+          <AppIcon :name="aiEnabled ? 'sparkles' : searchMode === 'rag' ? 'book' : 'search'" :size="21" />
           <input
             v-model="query"
             type="search"
             :maxlength="aiEnabled ? 2000 : 200"
-            :placeholder="aiEnabled ? '找物品，或说说想怎么整理…' : '找物品、箱子…'"
+            :placeholder="aiEnabled ? '找物品，或说说想怎么整理…' : searchMode === 'rag' ? '模糊找东西：说个大概、打错字也能找…' : '找物品、箱子…'"
             aria-label="搜索物品或箱子"
             @keydown.enter.prevent="submitSearch($event)"
           />
-          <button v-if="query && !aiEnabled" type="button" class="icon-btn plain" aria-label="清空搜索" @click="query = ''">
+          <button v-if="query" type="button" class="icon-btn plain" aria-label="清空搜索" @click="query = ''">
             <AppIcon name="close" :size="18" />
           </button>
           <button class="search-go" type="submit" :disabled="aiBusy || !query.trim()">
-            <AppIcon name="search" :size="16" /><span>查找</span>
+            <AppIcon :name="aiEnabled ? 'send' : 'search'" :size="16" /><span>{{ aiEnabled ? '问 AI' : '查找' }}</span>
           </button>
+        </div>
+        <div class="search-modes" role="tablist" aria-label="查找方式">
+          <button
+            v-for="m in SEARCH_MODES"
+            :key="m.value"
+            type="button"
+            role="tab"
+            class="mode-btn"
+            :class="{ active: searchMode === m.value }"
+            :aria-selected="searchMode === m.value"
+            @click="setSearchMode(m.value)"
+          >{{ m.label }}</button>
         </div>
       </form>
       <form class="inventory-search" role="search" @submit.prevent="submitPlan()">
@@ -443,8 +499,14 @@ function openContainer(id: number): void {
     <template v-if="query.trim() && !aiEnabled">
       <div class="section-head">
         <div>
-          <h2>搜索结果</h2>
-          <p>范围：{{ currentScopeLabel }} 的物品和箱子（范围在设置里调整）</p>
+          <h2>{{ searchMode === 'rag' ? 'RAG 检索结果' : '搜索结果' }}</h2>
+          <p v-if="searchMode === 'rag'">
+            范围：{{ currentScopeLabel }} ·
+            {{ ragMeta?.mode === 'hybrid' ? '语义 + 模糊匹配（向量）' : '本地模糊匹配（错字 / 少字 / 同义词）' }}
+            <template v-if="ragMeta && !ragMeta.configured">· 在设置 → AI 接口填 Embedding 模型可升级成语义查找</template>
+            <template v-else-if="ragMeta && ragMeta.configured && ragMeta.mode === 'local'">· 向量还没建好或网关不可达，已退回本地</template>
+          </p>
+          <p v-else>范围：{{ currentScopeLabel }} 的物品和箱子（范围在设置里调整）</p>
         </div>
         <button class="icon-btn plain" aria-label="朗读搜索结果" title="朗读搜索结果" @click="speakResults">
           <AppIcon name="volume" :size="19" />
@@ -498,8 +560,12 @@ function openContainer(id: number): void {
         class="empty"
       >
         <AppIcon name="search" :size="36" />
-        <h3>还没找到这件东西</h3>
-        <p>试试更短的名称，或到设置里把查找范围改回「全部」。</p>
+        <h3>{{ searchMode === 'rag' ? '没有找到相近的物品' : '还没找到这件东西' }}</h3>
+        <p>{{
+          searchMode === 'rag'
+            ? '换个说法再试，比如描述用途或颜色；设置里填了 Embedding 模型后还能按意思找。'
+            : '试试更短的名称，或到设置里把查找范围改回「全部」。'
+        }}</p>
         <button class="outline-btn" @click="query = ''">返回所有箱子</button>
       </div>
     </template>
@@ -555,13 +621,11 @@ function openContainer(id: number): void {
             :aria-label="'打开箱子：' + container.name"
             @click="openContainer(container.id)"
           >
-            <span class="container-cover" :class="'cover-tone-' + (index % 3)"
-              ><img
-                v-if="container.cover_attachment_id"
-                :src="attachmentUrl(container.cover_attachment_id)"
-                alt=""
-                loading="lazy" /><AppIcon v-else name="box" :size="30"
-            /></span>
+            <CoverCarousel
+              :class="'container-cover cover-tone-' + (index % 3)"
+              :ids="container.image_ids ?? (container.cover_attachment_id ? [container.cover_attachment_id] : [])"
+              :alt="container.name"
+            ><template #default><AppIcon name="box" :size="30" /></template></CoverCarousel>
             <span class="container-copy"
               ><span class="container-location">{{ container.group_name || '未分组' }}</span
               ><strong>{{ container.name }}</strong

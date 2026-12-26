@@ -8,6 +8,8 @@ export interface Container {
   id: number; name: string; notes: string; owner_id: number; owner_name: string;
   group_id?: number | null; group_name?: string | null;
   item_count: number; quantity_sum: number; attachment_count?: number; cover_attachment_id?: number | null;
+  /** 该箱子的全部图片附件 id（按上传先后升序，卡片多图轮播用） */
+  image_ids?: number[];
   item_names?: string | null; created_at?: string; updated_at?: string;
   /** 房间视图摆位：pos 为底面中心坐标，size 为宽/高/深。单位 1 ≈ 50cm，缺省视为未摆放。 */
   pos_x?: number; pos_y?: number; pos_z?: number;
@@ -38,7 +40,7 @@ export interface HistoryEntry {
   source: 'manual'|'ai'|'batch'|'system'|string; description: string; created_at: string; undone_at?: string | null; can_undo?: boolean
 }
 
-export interface AiSettings { base_url: string; model: string; has_api_key: boolean }
+export interface AiSettings { base_url: string; model: string; has_api_key: boolean; embed_model?: string }
 export interface MqStatus { enabled: boolean; connected: boolean; url: string; exchange: string; queue: string; last_error: string; client: string }
 export interface AiAction { type: string; item_id?: number; container_id?: number; data?: Record<string, unknown> }
 export interface ChatResponse { reply: string; action: AiAction | null; mode: 'ai' | 'local' }

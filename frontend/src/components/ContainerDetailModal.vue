@@ -7,6 +7,7 @@ import { useAppBootstrap } from '../composables/useAppBootstrap'
 import { useImagePreview } from '../composables/useImagePreview'
 import { useToast } from '../composables/useToast'
 import { api, attachmentUrl } from '../api'
+import CoverCarousel from './CoverCarousel.vue'
 import type { Item } from '../types'
 
 const props = defineProps<{ containerId: number | null }>()
@@ -58,8 +59,11 @@ watch([() => props.containerId, () => store.items], async ([id], [prevId], onCle
 function quantityText(item: Item) {
   return item.quantity == null ? '未记录' : `${item.quantity} 个`
 }
-function openCoverPreview(id: number | null | undefined) {
-  if (id) preview.open([attachmentUrl(id)])
+function openCoverPreview(index: number) {
+  const c = container.value
+  if (!c) return
+  const urls = (c.image_ids ?? (c.cover_attachment_id ? [c.cover_attachment_id] : [])).map((id) => attachmentUrl(id))
+  if (urls.length) preview.open(urls, index)
 }
 function onItemEdit(item: Item) {
   modals.openEditItem(item)
@@ -95,15 +99,15 @@ async function moveToGroup(groupId: number | null) {
     <div class="modal container-detail-modal">
       <div class="container-detail-head">
         <div class="container-detail-title-wrap">
-          <div class="container-detail-cover">
-            <img
-              v-if="container.cover_attachment_id"
-              :src="attachmentUrl(container.cover_attachment_id)"
-              alt=""
-              @click.stop="openCoverPreview(container.cover_attachment_id)"
-            />
-            <div v-else class="box-mark large"><AppIcon name="box" :size="27" /></div>
-          </div>
+          <CoverCarousel
+            class="container-detail-cover"
+            :ids="container.image_ids ?? (container.cover_attachment_id ? [container.cover_attachment_id] : [])"
+            :alt="container.name"
+            interactive
+            @open="openCoverPreview"
+          >
+            <template #default><AppIcon name="box" :size="27" /></template>
+          </CoverCarousel>
           <div>
             <p class="eyebrow">{{ container.owner_name }} · {{ container.item_count }} 种物品</p>
             <h3>{{ container.name }}</h3>

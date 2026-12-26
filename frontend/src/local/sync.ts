@@ -234,7 +234,10 @@ export async function pushToCloud(provider: 'github' | 'gitee', onProgress: (tex
   await persistNow()
   onProgress('正在整理数据…')
   const safe: LocalState = JSON.parse(JSON.stringify(state))
-  safe.ai = { base_url: safe.ai.base_url, model: safe.ai.model, api_key: '' } // 密钥绝不上云
+  safe.ai = {
+    base_url: safe.ai.base_url, model: safe.ai.model, api_key: '',
+    embed_model: safe.ai.embed_model ?? '',
+  } // 密钥绝不上云；Embedding 模型名不含密钥，随数据同步
   delete safe.pcs // 电脑开关配置（含控制令牌）只留本机，整段不上云
   const blobs = await blobAll()
 
@@ -331,6 +334,7 @@ export async function pullFromCloud(provider: 'github' | 'gitee', onProgress: (t
     base_url: incoming.ai?.base_url?.trim() || state.ai.base_url,
     model: incoming.ai?.model?.trim() || state.ai.model,
     api_key: state.ai.api_key,
+    embed_model: incoming.ai?.embed_model?.trim() || state.ai.embed_model || '',
   }
   incoming.pcs = state.pcs
   if (!Array.isArray(incoming.health)) incoming.health = state.health ?? []

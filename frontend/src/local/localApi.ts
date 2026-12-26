@@ -9,6 +9,8 @@ import {
   type GroupRow,
 } from './state'
 import { aiChat, aiExecute, aiPlanAction } from './ai'
+import { searchDocs } from './retrieve'
+import { ragRetrieve } from './embeddings'
 
 export interface LocalRequest {
   method: string
@@ -271,18 +273,27 @@ export async function localApi(req: LocalRequest): Promise<unknown> {
   }
 
   // ---- items ----
+  // 默认搜索：关键词 + 本地模糊匹配（二元组 / 编辑距离 / 同义词），不依赖网关
   if (path === '/api/items' && method === 'GET') {
-    const q = (query.get('q') || '').trim().toLocaleLowerCase()
+    const q = (query.get('q') || '').trim()
     const containerId = query.get('container_id') ? Number(query.get('container_id')) : null
+    if (q) {
+      const names = new Map(state.containers.map((c) => [c.id, c.name]))
+      const docs = state.items.map((row) => ({
+        id: row.id, name: row.name, notes: row.notes, tags: row.tags,
+        containerName: names.get(row.container_id) ?? '', row,
+      }))
+      let hits = searchDocs(docs, q)
+      if (containerId != null) hits = hits.filter((h) => h.item.row.container_id === containerId)
+      return hits.map((h) => itemView(h.item.row)) as unknown as Item[]
+    }
     let rows = state.items.map(itemView)
     if (containerId != null) rows = rows.filter((i) => i.container_id === containerId)
-    if (q) {
-      rows = rows.filter((i) => {
-        const c = state.containers.find((x) => x.id === i.container_id)
-        return (i.name + ' ' + i.notes + ' ' + i.tags + ' ' + (c?.name ?? '')).toLocaleLowerCase().includes(q)
-      })
-    }
     return rows as unknown as Item[]
+  }
+  // RAG 查找：本地模糊 + （配置了 Embedding 模型且网关可达时）向量语义混合
+  if (path === '/api/rag' && method === 'GET') {
+    return await ragRetrieve(query.get('q') || '')
   }
   if (path === '/api/items' && method === 'POST') {
     const payload = itemByNamePayload(b)
@@ -422,15 +433,22 @@ export async function localApi(req: LocalRequest): Promise<unknown> {
   // ---- settings / mq / ai ----
   if (path === '/api/settings' && method === 'GET') {
     // 单机模式：密钥保存在本机，回传给本机 UI 做星号回显
-    return { base_url: state.ai.base_url, model: state.ai.model, has_api_key: !!state.ai.api_key, api_key: state.ai.api_key }
+    return {
+      base_url: state.ai.base_url, model: state.ai.model, has_api_key: !!state.ai.api_key,
+      api_key: state.ai.api_key, embed_model: state.ai.embed_model ?? '',
+    }
   }
   if (path === '/api/settings' && method === 'POST') {
     if (b.base_url != null) state.ai.base_url = str(b.base_url)
     if (b.model != null) state.ai.model = str(b.model)
+    if (b.embed_model != null) state.ai.embed_model = str(b.embed_model).trim()
     // 传了 api_key 字段就以它为准（空串 = 主动清除密钥）；没传则保持原样
     if (b.api_key !== undefined && b.api_key !== null) state.ai.api_key = str(b.api_key).trim()
     persist()
-    return { base_url: state.ai.base_url, model: state.ai.model, has_api_key: !!state.ai.api_key }
+    return {
+      base_url: state.ai.base_url, model: state.ai.model, has_api_key: !!state.ai.api_key,
+      embed_model: state.ai.embed_model ?? '',
+    }
   }
   if (path === '/api/mq/status') {
     return { enabled: false, connected: false, url: '—', exchange: '—', queue: '—', last_error: '', client: '' }

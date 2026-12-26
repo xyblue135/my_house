@@ -3,6 +3,7 @@ import { api, apiUrl } from '../api'
 import { useAppStore } from '../store'
 import { useToast } from './useToast'
 import { compressFiles, compressImage, objectUrl } from '../utils/image'
+import { MAX_CONTAINER_IMAGES } from '../local/state'
 import type { Attachment, Container, HistoryEntry, Item } from '../types'
 
 interface ItemForm {
@@ -205,7 +206,12 @@ function createItemModalsImpl(): ItemModals {
   }
 
   async function uploadContainerPending(containerId: number) {
-    for (const file of containerPendingFiles.value) {
+    const room = Math.max(0, MAX_CONTAINER_IMAGES - containerAttachments.value.length)
+    const pending = containerPendingFiles.value
+    if (pending.length > room) {
+      toast(`每个箱子最多 ${MAX_CONTAINER_IMAGES} 张照片，多出的 ${pending.length - room} 张已忽略`)
+    }
+    for (const file of pending.slice(0, room)) {
       const form = new FormData()
       form.append('file', file)
       await api(`/api/containers/${containerId}/attachments`, { method: 'POST', body: form })

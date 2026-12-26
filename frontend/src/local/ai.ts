@@ -8,6 +8,7 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core'
 import { state, containerView, itemView, requireContainer, requireItem, nextId, now, logHistory, persist } from './state'
 import { setLight } from './statusLights'
+import { searchDocs } from './retrieve'
 
 const isNative = Capacitor.isNativePlatform()
 let lastRawOutput = ''
@@ -130,22 +131,18 @@ async function callGatewayReadonly(message: string): Promise<ChatResult> {
 }
 
 function localSearch(message: string): ChatResult {
-  const hay = (i: { name: string; notes: string; tags: string }, containerName: string) =>
-    (i.name + ' ' + i.notes + ' ' + i.tags + ' ' + containerName).toLocaleLowerCase()
-  const text = message.trim().toLocaleLowerCase()
-  // 中文无空格分词：用 2 字滑窗在物品文本里找命中（如「军刀在哪」命中「瑞士军刀」）
-  const windows = new Set<string>()
-  if (text.length <= 2) windows.add(text)
-  for (let i = 0; i + 2 <= text.length; i++) windows.add(text.slice(i, i + 2))
-  const hits = state.items.filter((i) => {
-    const c = state.containers.find((x) => x.id === i.container_id)
-    const h = hay(i, c?.name ?? '')
-    return [...windows].some((w) => h.includes(w))
-  })
-  if (!text || !hits.length) {
-    return { reply: '没有找到对应的物品（本地关键词检索）。', action: null, mode: 'local' }
+  // 与默认搜索共用同一套本地检索：关键词 + 二元组 / 编辑距离 / 同义词模糊匹配
+  const names = new Map(state.containers.map((c) => [c.id, c.name]))
+  const docs = state.items.map((row) => ({
+    id: row.id, name: row.name, notes: row.notes, tags: row.tags,
+    containerName: names.get(row.container_id) ?? '', row,
+  }))
+  const hits = searchDocs(docs, message)
+  if (!hits.length) {
+    return { reply: '没有找到对应的物品（本地关键词/模糊检索）。', action: null, mode: 'local' }
   }
-  const lines = hits.slice(0, 10).map((i) => {
+  const lines = hits.slice(0, 10).map(({ item }) => {
+    const i = item.row
     const v = itemView(i)
     return `「${i.name}」在箱子「${v.container_name}」${i.quantity != null ? `（${i.quantity} 个）` : ''}`
   })
@@ -159,7 +156,7 @@ export async function aiChat(message: string): Promise<ChatResult> {
     return res.reply ? res : localSearch(message)
   } catch (error) {
     const fallback = localSearch(message)
-    fallback.reply += `\n\nAI 接口调用失败（${(error as Error).message}），已降级到关键词检索。`
+    fallback.reply += `\n\nAI 接口调用失败（${(error as Error).message}），已降级到本地模糊检索。`
     return fallback
   }
 }

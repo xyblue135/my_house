@@ -6,6 +6,7 @@ import { useAppBootstrap } from '../composables/useAppBootstrap'
 import { useAppStore } from '../store'
 import { useImagePreview } from '../composables/useImagePreview'
 import { attachmentUrl } from '../api'
+import { MAX_CONTAINER_IMAGES } from '../local/state'
 import type { Attachment } from '../types'
 import ImageCropModal from './ImageCropModal.vue'
 
@@ -187,8 +188,8 @@ function formatTime(value?: string | null) {
             placeholder="如：书房抽屉、工具箱"
         /></label>
         <div class="option-panel">
-          <b>箱子照片（可选）</b>
-          <p class="muted">拍一张箱子外观，方便一眼认出。手机拍照会自动压缩。</p>
+          <b>箱子照片（可选，最多 {{ MAX_CONTAINER_IMAGES }} 张）</b>
+          <p class="muted">可拍多张（正面/侧面/内部），卡片上左右滑动查看；手机拍照会自动压缩。</p>
           <div class="upload-actions">
             <label class="upload-btn"
               ><AppIcon name="camera" :size="18" />拍照<input

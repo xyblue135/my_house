@@ -27,7 +27,7 @@ export function createAppStore(): AppStore {
     items: [],
     dashboard: null,
     mqStatus: { enabled: false, connected: false, url: '—', exchange: '—', queue: '—', last_error: '', client: '' },
-    aiSettings: { base_url: '', model: 'auto', has_api_key: false },
+    aiSettings: { base_url: '', model: 'auto', has_api_key: false, embed_model: '' },
     selectedOwnerId: 1,
     setOwner(id: number) { this.selectedOwnerId = id },
   }) as AppStore

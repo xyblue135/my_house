@@ -36,6 +36,7 @@ async function saveSettings() {
   const payload: Record<string, string> = {
     base_url: store.aiSettings.base_url.trim(),
     model: store.aiSettings.model.trim() || 'auto',
+    embed_model: (store.aiSettings.embed_model ?? '').trim(),
   }
   if (apiKeyInput.value.trim()) payload.api_key = apiKeyInput.value.trim()
   try {
@@ -460,6 +461,16 @@ async function pcAction(host: PcHostRow, action: 'wake' | 'sleep' | 'shutdown' |
           </div>
         </label>
         <label>模型<input v-model="store.aiSettings.model" placeholder="auto" /></label>
+        <label
+          >Embedding 模型（RAG 用，可留空）
+          <input
+            v-model="store.aiSettings.embed_model"
+            placeholder="如 bge-m3 / Qwen3-Embedding-0.6B"
+        /></label>
+        <p class="muted" style="margin: -4px 0 0; font-size: 12px">
+          RAG 按钮会调用网关的 /embeddings（同一地址与密钥）给物品算向量，只缓存在本机、不上云。
+          留空或网关不可达时，RAG 自动退回本地模糊匹配（错字、少字、同义词）。
+        </p>
         <div class="settings-actions">
           <button class="primary-btn">保存设置</button>
           <span v-if="settingsSaved">已保存</span>
